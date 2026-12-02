@@ -164,6 +164,44 @@ def test_labeling() -> None:
           "데이터셋 클래스를 한글로 지어도 초안이 붙는다")
 
 
+def test_ignore_regions() -> None:
+    """정답에서 뺀 영역(Ignore) — 놓침으로도, 그 안의 탐지를 헛탐지로도 세지 않는다."""
+    print("제외 영역")
+    import tempfile
+
+    import evaluate as ev
+
+    B = ev.Box
+    ign = [B("Ignore", .10, .10, .30, .50)]
+    half_seen = B("AMR", .10, .10, .18, .50, .8)          # 반쯤 가려진 AMR 의 보이는 쪽만 잡음
+    outside = B("AMR", .60, .60, .70, .70, .8)
+    kept, dropped = ev.drop_ignored([half_seen, outside], ign)
+    check(kept == [outside] and dropped == 1, "제외 영역 안에 든 탐지는 세지 않는다")
+    kept, _ = ev.drop_ignored([B("AMR", .25, .40, .45, .60, .8)], ign)
+    check(len(kept) == 1, "제외 영역에 조금 걸친 탐지(절반 미만)는 그대로 센다")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "images").mkdir()
+        (d / "labels").mkdir()
+        (d / "images" / "a.jpg").write_bytes(b"x")
+        (d / "classes.txt").write_text("AMR\nHuman\nIgnore\n", encoding="utf-8")
+        (d / "labels" / "a.txt").write_text("0 0.5 0.5 0.2 0.2\n2 0.2 0.3 0.2 0.4\n", encoding="utf-8")
+        samples, _ = ev.load_set(d)
+        s = samples[0]
+        check([b.cls for b in s.truth] == ["AMR"] and len(s.ignore) == 1,
+              "classes.txt 의 Ignore 는 정답이 아니라 제외 영역으로 읽는다")
+
+    # 앞사람(정답)과 크게 겹치는 뒷사람(제외 영역) — 앞사람을 잡은 탐지는 빠지면 안 된다
+    front = B("Human", .40, .30, .50, .80)
+    behind = B("Ignore", .38, .25, .52, .75)
+    det_front = B("Human", .40, .31, .50, .80, .9)
+    det_behind = B("Human", .39, .26, .49, .70, .6)       # 뒷사람을 잡았지만 짝이 없다
+    pred, dropped = ev.apply_ignore([front], [behind], [det_front, det_behind])
+    check(pred == [det_front] and dropped == 1 and ev.match([front], pred).ok,
+          "정답과 짝지은 탐지는 제외 영역과 겹쳐도 센다 (짝 없는 탐지만 뺀다)")
+
+
 def test_shared_inference() -> None:
     """평가·초안이 실시간 화면과 같은 판독을 하는지 — 같은 코드를 쓰는지 본다."""
     print("판독 공유")
@@ -178,7 +216,7 @@ def test_shared_inference() -> None:
 
 
 def main() -> int:
-    for fn in (test_evaluation, test_labeling, test_shared_inference):
+    for fn in (test_evaluation, test_labeling, test_ignore_regions, test_shared_inference):
         fn()
     print(f"\n검증 {CHECKS}개 통과 ({time.strftime('%H:%M:%S')})")
     return 0

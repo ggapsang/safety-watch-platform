@@ -172,7 +172,8 @@ function renderEvalResult() {
     ["일치 IoU", s.thresholds.match_iou],
     ["소요", `${s.seconds}초`],
   ].map(([k, val]) => `<span>${k} <b>${esc(val)}</b></span>`).join("")
-    + (s.ignored_detections ? `<span>평가 대상 밖 탐지 <b>${s.ignored_detections}</b>개(버림)</span>` : "");
+    + (s.ignored_detections ? `<span>평가 대상 밖 탐지 <b>${s.ignored_detections}</b>개(버림)</span>` : "")
+    + (s.ignore_regions ? `<span>제외 영역 <b>${s.ignore_regions}</b>곳 (안에 든 탐지 ${s.dropped_in_ignore}개 안 셈)</span>` : "");
 
   const warn = s.class_names_assumed
     ? `<div class="warn">classes.txt 가 없어 정답 클래스를 <b>0=AMR, 1=Human</b> 으로 가정했습니다.

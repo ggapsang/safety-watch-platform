@@ -61,7 +61,13 @@ GT_ALIASES = {
     "물류로봇": "AMR", "물류 로봇": "AMR",
     "human": "Human", "person": "Human", "people": "Human",
     "pedestrian": "Human", "사람": "Human",
+    "ignore": "Ignore", "제외": "Ignore", "무시": "Ignore", "dontcare": "Ignore",
 }
+IGNORE = "Ignore"
+# 정답에서 빼는 영역(classes.txt 의 Ignore). 절반 넘게 가려지거나 화면 밖으로 잘린 AMR·사람처럼 '있다' 고도 '없다' 고도
+# 하기 어려운 것을 여기에 둔다. 이 영역은 놓침으로 세지 않고, 이 영역 안에 들어간 탐지(탐지 박스
+# 넓이의 절반 이상이 들어간 것)도 헛탐지로 세지 않는다 — KITTI 의 DontCare 와 같은 방식이다.
+IGNORE_IOA = 0.5
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".bmp")
 MATCH_IOU = 0.5
@@ -93,6 +99,7 @@ class Sample:
     image: Path
     label: Path | None        # 정답 파일. 판독 전용이면 None
     truth: list[Box] = field(default_factory=list)
+    ignore: list[Box] = field(default_factory=list)   # 정답에서 뺀 영역 (IGNORE 머리말)
 
 
 def find_images(set_dir: Path) -> tuple[Path, list[Path]]:
@@ -141,7 +148,7 @@ def load_class_names(set_dir: Path, image_dir: Path) -> tuple[list[str], bool]:
                 names.append(hit or raw)
             if unknown:
                 raise EvalError(f"{p.name} 에 알 수 없는 클래스가 있습니다: {', '.join(unknown)} "
-                                f"— AMR 또는 Human(사람·person 등)이어야 합니다")
+                                f"— AMR, Human(사람·person 등), Ignore(제외 영역) 중 하나여야 합니다")
             return names, False
     return list(CLASSES), True
 
@@ -191,7 +198,11 @@ def load_set(set_dir: Path, *, predict_only: bool = False) -> tuple[list[Sample]
 
     names, assumed = (load_class_names(set_dir, image_dir) if mode == "evaluate"
                       else (list(CLASSES), False))
-    samples = [Sample(img, lab, parse_yolo(lab, names) if lab else []) for img, lab in labels.items()]
+    samples = []
+    for img, lab in labels.items():
+        boxes = parse_yolo(lab, names) if lab else []
+        samples.append(Sample(img, lab, [b for b in boxes if b.cls != IGNORE],
+                              [b for b in boxes if b.cls == IGNORE]))
     return samples, {"mode": mode, "image_dir": str(image_dir), "class_names": names,
                      "class_names_assumed": assumed}
 
@@ -267,6 +278,39 @@ def iou(a: Box, b: Box) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def drop_ignored(pred: list[Box], ignore: list[Box], thr: float = IGNORE_IOA) -> tuple[list[Box], int]:
+    """제외 영역 안의 탐지를 뺀다. (남은 탐지, 뺀 수)
+
+    탐지 박스 넓이의 `thr` 이상이 어느 제외 영역 안에 들어가면 그 탐지는 세지 않는다. 반쯤
+    가려진 AMR 을 모델이 보이는 부분만 잡아도(박스가 작아도) 제외 영역 안에 들어간다.
+    """
+    if not ignore:
+        return pred, 0
+    keep = []
+    for p in pred:
+        area = (p.x2 - p.x1) * (p.y2 - p.y1)
+        inside = max((max(0.0, min(p.x2, g.x2) - max(p.x1, g.x1))
+                      * max(0.0, min(p.y2, g.y2) - max(p.y1, g.y1)) for g in ignore), default=0.0)
+        if area > 0 and inside / area >= thr:
+            continue
+        keep.append(p)
+    return keep, len(pred) - len(keep)
+
+
+def apply_ignore(truth: list[Box], ignore: list[Box], found: list[Box],
+                 thr: float = MATCH_IOU) -> tuple[list[Box], int]:
+    """제외 영역을 적용한 탐지 목록. (셀 탐지, 뺀 수)
+
+    정답과 먼저 짝짓고, **짝이 없는 탐지만** 제외 영역에 들었는지 본다. 거꾸로 하면 가려진
+    뒷사람의 제외 영역이 앞사람과 겹쳐, 앞사람을 맞게 잡은 탐지까지 빠진다(실제로 그랬다).
+    """
+    first = match(truth, found, thr)
+    hit = {pi for _, pi, _ in first.matched}
+    kept, dropped = drop_ignored([found[i] for i in first.false_pos], ignore)
+    keep_ids = {id(b) for b in kept}
+    return [b for i, b in enumerate(found) if i in hit or id(b) in keep_ids], dropped
+
+
 @dataclass
 class Verdict:
     matched: list[tuple[int, int, float]]    # (정답 번호, 탐지 번호, IoU)
@@ -307,7 +351,7 @@ def match(truth: list[Box], pred: list[Box], thr: float = MATCH_IOU) -> Verdict:
 # 결과 이미지와 관제 화면에서 AMR·Human 이 같은 색이어야 보는 사람이 헷갈리지 않는다.
 PALETTE = ["#e8703a", "#4a9eda", "#5db872", "#d4a017",
            "#a978d8", "#3fb8ae", "#e0679b", "#8a9a5b"]
-RED, GREEN = (40, 40, 230), (70, 180, 70)                  # BGR
+RED, GREEN, GRAY = (40, 40, 230), (70, 180, 70), (150, 150, 150)   # BGR
 
 
 def _djb2(text: str) -> int:
@@ -356,7 +400,8 @@ def _tag(img, text, x, y, color, scale, thickness):
 
 
 def annotate(frame, pred: list[Box], truth: list[Box], verdict: Verdict | None,
-             overrides: dict[str, str] | None = None):
+             overrides: dict[str, str] | None = None, ignore: list[Box] | None = None,
+             dropped: list[Box] | None = None):
     """판독 결과를 그린 이미지.
 
     탐지 박스는 클래스 색(대시보드와 같음)에 'AMR 0.92'. 정답과 비교했다면 헛탐지는 빨간
@@ -381,6 +426,15 @@ def annotate(frame, pred: list[Box], truth: list[Box], verdict: Verdict | None,
         text = f"{b.cls} {b.score:.2f}" if b.score is not None else b.cls
         _tag(img, text + (" FP" if i in fp else ""), p1[0], p1[1], RED if i in fp else col,
              scale, ft)
+
+    # 제외 영역은 회색 점선, 그 안이라 세지 않은 탐지는 회색 글자로 — 왜 빠졌는지 보이게.
+    for b in ignore or []:
+        p1, p2 = px(b)
+        _dashed_rect(img, p1, p2, GRAY, max(1, th - 1), max(6, round(10 * unit)))
+        _tag(img, "IGNORE", p1[0], p2[1] + round(22 * unit), GRAY, scale * 0.9, ft)
+    for b in dropped or []:
+        p1, p2 = px(b)
+        cv2.rectangle(img, p1, p2, GRAY, max(1, th - 1))
 
     if verdict:
         for i in verdict.missed:
@@ -458,10 +512,17 @@ def evaluate(set_dir: Path, cfg, *, out_dir: Path | None = None,
     evaluating = info["mode"] == "evaluate"
     per_class = {c: {"tp": 0, "fp": 0, "fn": 0} for c in CLASSES}
     rows, matched_images = [], 0
+    ignore_regions = dropped_total = 0
     try:
         for n, s in enumerate(samples, 1):
             frame = _read_image(s.image)
-            pred = detector.detect(frame)
+            found = detector.detect(frame)
+            pred = found
+            if evaluating and s.ignore:
+                pred, dropped = apply_ignore(s.truth, s.ignore, found, match_iou)
+                dropped_total += dropped
+            ignore_regions += len(s.ignore)
+            # 판독 결과 txt 에는 모델이 낸 것을 전부 남긴다.
             verdict = match(s.truth, pred, match_iou) if evaluating else None
             if verdict:
                 matched_images += verdict.ok
@@ -473,9 +534,10 @@ def evaluate(set_dir: Path, cfg, *, out_dir: Path | None = None,
                     per_class[pred[pi].cls]["fp"] += 1
 
             _write_jpg(out / "annotated" / (s.image.stem + ".jpg"),
-                       annotate(frame, pred, s.truth, verdict, overrides))
+                       annotate(frame, pred, s.truth, verdict, overrides, s.ignore,
+                                [b for b in found if b not in pred]))
             (out / "predictions" / (s.image.stem + ".txt")).write_text(
-                "".join(_yolo_line(b) + "\n" for b in pred), encoding="utf-8")
+                "".join(_yolo_line(b) + "\n" for b in found), encoding="utf-8")
             rows.append({
                 "image": s.image.name,
                 "verdict": ("일치" if verdict.ok else "불일치") if verdict else "-",
@@ -484,7 +546,7 @@ def evaluate(set_dir: Path, cfg, *, out_dir: Path | None = None,
                 "matched": len(verdict.matched) if verdict else "",
                 "missed": len(verdict.missed) if verdict else "",
                 "false_pos": len(verdict.false_pos) if verdict else "",
-                "detections": "; ".join(f"{b.cls} {b.score:.2f}" for b in pred),
+                "detections": "; ".join(f"{b.cls} {b.score:.2f}" for b in found),
             })
             if progress:
                 progress(n, len(samples), s.image.name, verdict.ok if verdict else None)
@@ -507,6 +569,9 @@ def evaluate(set_dir: Path, cfg, *, out_dir: Path | None = None,
         "pass": (rate >= criterion) if rate is not None else None,
         "per_class": per_class if evaluating else None,
         "ignored_detections": detector.ignored,
+        # 정답에서 뺀 영역(Ignore) 수와, 그 안에 들어가 세지 않은 탐지 수
+        "ignore_regions": ignore_regions if evaluating else None,
+        "dropped_in_ignore": dropped_total if evaluating else None,
         "models": [p.name for p in detector.paths],
         # 같은 모델이라도 입력 크기가 다르면 결과가 다르다 — 재현 근거로 남긴다.
         "imgsz": sizes,
@@ -584,6 +649,8 @@ def main(argv: list[str]) -> int:
     if summary["per_class"]:
         for c, v in summary["per_class"].items():
             print(f"{c:<6} 맞춤 {v['tp']} · 놓침 {v['fn']} · 헛탐지 {v['fp']}")
+    if summary.get("ignore_regions"):
+        print(f"제외   정답에서 뺀 영역 {summary['ignore_regions']}곳 · 그 안의 탐지 {summary['dropped_in_ignore']}개는 세지 않음")
     print(f"결과   {Path(args.set_dir) / 'results' / summary['run']}")
     print()
     print("=" * 72)
